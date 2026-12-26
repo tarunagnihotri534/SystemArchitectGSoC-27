@@ -108,15 +108,21 @@ flowchart TD
 
 ---
 
-## 8. GitHub API Cost, Limits, Caching, and Cooldown
+## 8. GitHub API Cost, Rate Limiting, Caching, and Cooldown
 
 - **API cost per run:** For a repo with $N$ open PRs:
   - 1+ calls to list open PRs for that repo (Note: `GitHubRestAdapter.list_open_pull_requests()` in `rest.py` currently lists across *all* org repos; for `/pr-sequence` we should fetch only `/repos/{owner}/{repo}/pulls?state=open` directly — **to be verified** against `rest.py` helpers).
   - Up to $4N$ calls for per-PR detail (`get_pull_request` for `mergeable`), reviews, check runs, and changed files. For $N = 15$ open PRs, that is ~61 REST calls.
-- **Limits:** Cap analysis at e.g. `MAX_PRS = 25` open PRs per run (sorted by `updated_at` or `created_at`) and cap `/files` pagination at 1 page (100 files) per PR so a single command cannot exhaust GitHub quota.
-- **Caching & cooldown:**
-  - Short in-memory TTL cache (e.g. 60–120s per `(org, repo)`) so repeated runs don't re-hit GitHub.
-  - Per-user/guild `@app_commands.checks.cooldown` (e.g. 30s, matching other heavy commands in `bot.py`).
+- **Hard limits:**
+  - Cap analysis at `MAX_PRS = 25` open PRs per run (sorted by `updated_at` / `created_at`) and cap `/files` pagination at 1 page (100 files) per PR so a single command cannot exhaust GitHub quota.
+- **Rate-limit guard:**
+  - Check remaining GitHub API quota before/during fetches (reusing rate-limit headers / `_is_rate_limit_exhausted()` in `src/ghdcbot/adapters/github/rest.py` — exact helper exposure **to be verified**).
+  - If remaining quota drops below a safety reserve (e.g. `< 100` calls) or GitHub returns `403`/`429`, abort further fetches immediately, return the last cached sequence (marked *"cached — GitHub rate limit low"*) if available, or show an ephemeral retry-later message so background syncs are never starved.
+- **Bounded TTL cache:**
+  - In-memory `OrderedDict` cache keyed by `(org.lower(), repo.lower())` with a 60–120s TTL and bounded max size (e.g. 64 entries, matching the bounded `OrderedDict` pattern of `PRPreviewRateLimiter` in `src/ghdcbot/engine/pr_context.py`).
+  - Repeated `/pr-sequence` calls for the same repo within the TTL return the cached embed immediately with **0** GitHub API calls.
+- **Cooldown (rate limiting on Discord):**
+  - Per-user/guild `@app_commands.checks.cooldown(1, 30.0)` in `bot.py` (matching other heavy slash commands) plus per-repo cache deduplication so multiple maintainers in the same channel share the cached result.
 
 ---
 
@@ -159,7 +165,7 @@ No. It checks **all GitHub PR reviews** (`get_pull_request_reviews()`), includin
 GitHub sometimes returns `mergeable: None` right after a push. Instead of guessing, `/pr-sequence` places that PR in **`Not ready`** with `"Mergeability pending — re-run shortly"`.
 
 **Q4. Won't a repo with 40+ open PRs hit GitHub's rate limit?**  
-To keep API usage bounded, v1 caps analysis at `MAX_PRS = 25` open PRs per run, limits `/files` to the first page (100 files), caches results in memory for 60–120 seconds per `(org, repo)`, and enforces a 30-second command cooldown.
+To protect GitHub quota, v1 caps analysis at `MAX_PRS = 25` open PRs per run, limits `/files` to 1 page (100 files), uses a bounded in-memory TTL cache (60–120s per `(org, repo)`), enforces a 30s Discord cooldown, and checks remaining GitHub rate-limit quota so it falls back to cached output or aborts cleanly instead of starving background syncs.
 
 **Q5. Can `/pr-sequence` accidentally merge, comment, or change anything on GitHub or in SQLite?**  
 No. It only uses read-only GitHub `GET` calls, never touches `github_writer` or `SqliteStorage`, and ships disabled by default behind a config flag.
