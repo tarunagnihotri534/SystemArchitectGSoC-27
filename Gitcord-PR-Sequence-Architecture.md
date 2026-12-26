@@ -144,3 +144,23 @@ flowchart TD
   1. **Who can run it?** Should `/pr-sequence` be restricted to maintainers/mentors (`allow_all_by_default=False`, like `/repo-health` and `/sync`) or open to all guild members (like `/pr-status`)?
   2. **Which repos?** Should it respect `github.repos` allow/deny filtering (via `is_repo_allowed()`, same as `/pr-status`), and are there any repos to exclude?
   3. **How to rank PRs?** Are you happy with: *(Not ready filtered out) → `Depends on #N` → approvals → shared-file overlap → oldest PR*, and should PRs with **pending** CI be marked "Not ready" or shown in a separate "Waiting on CI" group?
+
+---
+
+## 12. Maintainer FAQ (Expected Questions & Answers)
+
+**Q1. Will PRs with `Changes requested` be hidden?**  
+No. They are still listed in the **`Not ready`** section with the reason (e.g., `Changes requested by @maintainer`). Because `current_review_states()` in `src/ghdcbot/engine/pr_context.py` tracks each reviewer's *latest* verdict, once that reviewer approves, the PR automatically moves into **`Ready to merge`**.
+
+**Q2. Does it only list CodeRabbit-approved PRs?**  
+No. It checks **all GitHub PR reviews** (`get_pull_request_reviews()`), including human maintainers—not just CodeRabbit. A human-approved PR is listed in **`Ready to merge`**, and even unapproved PRs (0 approvals, passing CI, no conflicts, no `CHANGES_REQUESTED`) can be shown below approved PRs unless you prefer requiring at least 1 human approval in v1.
+
+**Q3. What if GitHub's `mergeable` status is `None` (still computing)?**  
+GitHub sometimes returns `mergeable: None` right after a push. Instead of guessing, `/pr-sequence` places that PR in **`Not ready`** with `"Mergeability pending — re-run shortly"`.
+
+**Q4. Won't a repo with 40+ open PRs hit GitHub's rate limit?**  
+To keep API usage bounded, v1 caps analysis at `MAX_PRS = 25` open PRs per run, limits `/files` to the first page (100 files), caches results in memory for 60–120 seconds per `(org, repo)`, and enforces a 30-second command cooldown.
+
+**Q5. Can `/pr-sequence` accidentally merge, comment, or change anything on GitHub or in SQLite?**  
+No. It only uses read-only GitHub `GET` calls, never touches `github_writer` or `SqliteStorage`, and ships disabled by default behind a config flag.
+
