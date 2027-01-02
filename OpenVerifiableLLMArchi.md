@@ -24,9 +24,13 @@ This document provides a comprehensive technical reference for the architecture,
    - 5.1 [Deterministic Training & Boundary Stamping](#51-deterministic-training--boundary-stamping)
    - 5.2 [Independent Segment Verification (`verify_segment.sh` / `ovl.py verify`)](#52-independent-segment-verification-verify_segmentsh--ovlpy-verify)
    - 5.3 [Document Exclusion Forking (`cmd_fork`) & LOO Evaluation](#53-document-exclusion-forking-cmd_fork--loo-evaluation)
-6. [Security & Cryptographic Trust Model](#6-security--cryptographic-trust-model)
-7. [Deployment, Pod Orchestration & Model Export](#7-deployment-pod-orchestration--model-export)
-8. [Architectural Limitations & Potential Improvements](#8-architectural-limitations--potential-improvements)
+6. [Training Verification Deep Dive](#6-training-verification-deep-dive)
+   - 6.1 [Two-Tier Verification Model (CPU Consistency vs. GPU Bit-Replay)](#61-two-tier-verification-model-cpu-consistency-vs-gpu-bit-replay)
+   - 6.2 [Segment Replay & Fork Verification (`verify_segment`)](#62-segment-replay--fork-verification-verify_segment)
+   - 6.3 [Probabilistic Coverage & Performance Benchmarks](#63-probabilistic-coverage--performance-benchmarks)
+7. [Security & Cryptographic Trust Model](#7-security--cryptographic-trust-model)
+8. [Deployment, Pod Orchestration & Model Export](#8-deployment-pod-orchestration--model-export)
+9. [Architectural Limitations & Future Improvements](#9-architectural-limitations--future-improvements)
 
 ---
 
@@ -105,9 +109,12 @@ flowchart TD
 
 ### 3.2 Model Architecture & Determinism Controls (`simple/model.py`)
 `simple/model.py` defines `TinyGPT` (alongside three experimental op-family baselines: `MLPLanguageModel`, `LSTMLanguageModel`, `TinyCNN` used in hardware nondeterminism studies):
-- **Configuration (`RECIPE`):** 6 layers, 6 heads, 384 embed dim, 512 max sequence length, 32,000 vocab size, `dropout=0`, tied input/output embeddings (`lm_head.weight = transformer.wte.weight`), ~23.1M parameters.
+- **Configuration (`RECIPE`):** 6 layers (`num_layers=6`), 6 heads (`num_heads=6`), 384 embed dim (`embed_dim=384`), 512 max sequence length (`max_seq_len=512`), 32,000 byte-level BPE vocab (`vocab_size=32000`), `dropout=0`, tied input/output embeddings (`lm_head.weight = transformer.wte.weight`), ~23.1M dense parameters.
+- **Forward Pass Design:** Input token IDs look up token + positional embeddings (`wte(idx) + wpe(pos)`), pass through 6 Pre-LayerNorm transformer blocks (`ln_1` → `CausalSelfAttention` → residual, `ln_2` → 4× `Linear` + `GELU` + `Linear` MLP → residual), then `ln_f` → tied `lm_head` logits.
+- **Mixed Precision & Optimizer:** Forward pass runs under `torch.autocast(DEV, dtype=torch.bfloat16, cache_enabled=False)`, masked cross-entropy loss is computed in `float32`, and updates use `AdamW(lr=schedule, weight_decay=0.01, betas=(0.9, 0.999), eps=1e-8, foreach=True, fused=False)`. Learning rate is a pure function of `(phase, global_step)` (2,000-step linear warmup + cosine decay `0.0006 → 0.00006` on Wikipedia; flat `0.0001` on conversation).
 - **Manual Attention (`attn_impl="manual"`):** Avoids fused `scaled_dot_product_attention` backends in favor of explicit `(q @ k.T) * (1 / sqrt(d))` + causal mask + `F.softmax` + `@ v` so kernel selection remains deterministic.
 - **CUDA Determinism (`ovl.py:deterministic()`):** Sets `CUBLAS_WORKSPACE_CONFIG=:4096:8`, disables `allow_tf32` on matmul and cuDNN, disables `bf16`/`fp16` reduced-precision reductions, sets `cudnn.benchmark = False`, `cudnn.deterministic = True`, and `torch.use_deterministic_algorithms(True)`.
+- **Container CPU Quota Awareness (`cpu_threads()`):** Reads `/sys/fs/cgroup/cpu.max` and caps the prefetch pool to `min(quota_cores, 4)` so rented GPU pods do not get throttled by host-wide `os.cpu_count()` oversubscription.
 
 ### 3.3 Prepared Data Stream & Seeding (`simple/data.py`)
 `simple/data.py` is copied unchanged from the data-preparation commit (`3f882ad`) to guarantee identical token IDs (`PAD, BOS, EOS, USER, ASSISTANT, OFFSET = range(6)`), `_collate()` batch padding, `np.memmap` stream readers, and single-threaded CPU `configure(seed)` initialization.
@@ -215,7 +222,30 @@ sequenceDiagram
 
 ---
 
-## 6. Security & Cryptographic Trust Model
+## 6. Training Verification Deep Dive
+
+### 6.1 Two-Tier Verification Model (CPU Consistency vs. GPU Bit-Replay)
+
+| Tier | Command | Hardware | What It Proves |
+| :--- | :--- | :--- | :--- |
+| **Consistency Check** | `bash simple/check_release.sh` / `ovl.py verify --weights` | Any CPU (~2 min) | `chain.jsonl` links are unbroken, `anchor.json` matches the chain head and release hashes, DigiCert & FreeTSA `.tsr` timestamps are valid, and released `.pt`/`.safetensors` weights match the `base`/`final` entry's `model_digest`. Recomputes no training. |
+| **Segment Verification** | `bash simple/verify_segment.sh` / `ovl.py verify --segment K` | RTX 5090 (~20 min/segment) | Loads `ckpt-K.pt`, replays all 18,080 updates to boundary `K+1`, and proves bit-for-bit `MATCH` on `kind`, `control`, `state_digest`, and `model_digest`. |
+
+### 6.2 Segment Replay & Fork Verification (`verify_segment`)
+For any segment $k \to k+1$:
+1. **Standard Segments:** `verify_segment()` initializes `fresh()`, loads `ckpt-k.pt` (`control`, `model`, `opt`), invokes `run_phases()` from `chain[k]["control"]`, and returns `STOP` at the first `on_boundary` callback. It asserts exact equality on `kind`, `control` (including `pos`, `cursor`, and `batches` hash), `state_digest(model, opt)`, and `model_digest(model)`.
+2. **Fork Entries (`want["kind"] == "fork"`):** Verifies that `state` and `model` digests remain identical to `chain[k]`, all non-`exclude` control fields match `chain[k]["control"]`, `chain[k]` was in `"wikipedia"` with no prior `"exclude"`, and every `[start, count]` exclusion range satisfies `start >= cursor` and `count > 0`.
+3. **Strict Shape & Anchor Guards:** `verify --weights` rejects tensors whose shape differs from `TinyGPT` (`#506`), `read_chain()` rejects non-integer indices (`#492`), and `verify` requires `anchor.json` + both RFC 3161 timestamps unless `--no-anchor` / `--no-timestamps` is passed for unanchored local runs.
+
+### 6.3 Probabilistic Coverage & Performance Benchmarks
+- **Sampling Odds (`spec/OVL/Odds.lean`):** With $N=37$ segments, $M$ independent random checks miss a single tampered segment with probability $((N-1)/N)^M$ (**110 checks → 95% confidence**, **169 checks → 99% confidence**).
+- **Measured Throughput (`docs/how-it-works.md`, `simple/bench_sizes.py`):**
+  - **23.1M model on RTX 5090:** **63 ms/update** (~19–20 min per 18,080-step segment; ~10 h clean train; ~US\$21 for a clean train + full 37-segment check at \$1.19/hr).
+  - **Released Oct 2026 run:** **37 / 37 segments** recomputed bit for bit by the project on a second RTX 5090 (`follow.sh` live shadow pod + post-run checks).
+
+---
+
+## 7. Security & Cryptographic Trust Model
 
 - **Tamper-Evident Chain:** Modifying any weight, optimizer state, hyperparameter, or batch in segment $k$ alters `state` or `batches` in entry $k+1$, breaking every subsequent `previous` link and `anchor.json`.
 - **Anti-Backdating:** RFC 3161 `.tsr` tokens from two independent authorities bind `chain.jsonl` entries to wall-clock time.
@@ -224,7 +254,7 @@ sequenceDiagram
 
 ---
 
-## 7. Deployment, Pod Orchestration & Model Export
+## 8. Deployment, Pod Orchestration & Model Export
 
 - **Production Training (`simple/run_full.sh`):** Runs `bench`, `train` (resuming safely from the last validated `chain.jsonl` entry unless `final` is committed), spot-checks segments, and runs a chat sample.
 - **Live Shadow Verification (`simple/follow.sh`):** Runs on a second GPU pod during training to mirror checkpoints and verify each segment as soon as its boundary closes.
@@ -234,9 +264,14 @@ sequenceDiagram
 
 ---
 
-## 8. Architectural Limitations & Potential Improvements
+## 9. Architectural Limitations & Future Improvements
 
-1. **Single-GPU-Type Determinism Lock-In:** Bit-exact replay currently holds only on the training GPU family (`RTX 5090`, CUDA 12.8, PyTorch 2.8.0) due to hardware-specific floating-point reduction trees. Future work could explore deterministic fixed-point/emulated reductions or multi-architecture reference anchors.
-2. **Tokenizer Not Committed in `chain.jsonl` / `stream.json`:** As documented in `simple/README.md`, `tokenizer.json` is not currently hashed inside `stream.json` or `chain.jsonl` entry 0; adding a `tokenizer` digest to entry 0 would close that provenance gap.
-3. **Single-GPU Training Scale:** The current loop runs single-process on one GPU without distributed tensor/pipeline parallelism; scaling to larger models would require deterministic collective reductions (`allreduce` order pinning).
-4. **Windows File Locking:** On native Windows, `fcntl` is unavailable (`ovl.py` sets `fcntl = None`), so concurrent `train` invocations on the same `--out` directory are not lock-protected there.
+1. **Synchronous Boundary Checkpointing (GPU Idle Time):** `boundary()` currently runs `state_digest()` CPU tensor copies, `_atomic_torch_save()`, and `chain.jsonl` `fsync` synchronously on the main thread, leaving the GPU idle at every 18,080-step boundary.
+   - *Improvement:* Snapshot tensors to pinned CPU RAM and offload hashing, `.pt` serialization, and ordered `chain.jsonl` appends to a single-slot background writer thread (preserving checkpoint-before-chain crash safety).
+2. **Unpinned Host Prefetch Transfers:** `step()` uses `non_blocking=True` for host-to-device copies, which only overlaps asynchronously when host tensors are pinned; adding `pin_memory()` in `prefetch()` improves CPU→GPU overlap without altering any computed bit.
+3. **Full 22 GB Data Download per Segment Check:** `verify_segment.sh` currently fetches the full prepared stream to verify one segment; publishing per-segment data slices (`docs/roadmap.md`) cuts checker bandwidth and cost significantly.
+4. **Self-Reported Check Results:** Community check outputs are currently self-reported; signing check results and selecting segments via a public randomness beacon (e.g., `drand`) prevents fake or cherry-picked reports.
+5. **Tokenizer Not Committed in `chain.jsonl` / `stream.json`:** `tokenizer.json` is not currently hashed in `stream.json` or entry `0`. Future improvements include: (a) hashing `tokenizer.json` in `stream.json` and entry `0`, (b) deterministic/committed BPE tokenizer training, and (c) round-trip text-to-token verification in `proof.py` / `loo_eval.py`.
+6. **Near-Duplicates in Exclusion Forks:** Document-level exclusion (`cmd_fork`) leaves other articles mentioning the excluded subject in the corpus; topic-level exclusion filters (with filter code/version committed in `chain.jsonl`) are planned to close this gap.
+7. **Single-GPU-Type Determinism Lock-In & Scale:** Bit-exact replay currently holds only on `RTX 5090` (CUDA 12.8, PyTorch 2.8.0) and single-GPU runs. Cross-architecture verification (via fixed-point/defined-rounding paths) and deterministic multi-GPU collectives remain open research areas.
+8. **Linear Article Lookup & Windows File Locking:** `proof.py:find_article()` scans `documents.jsonl` linearly (solvable with a `page_id → byte_offset` index), and native Windows lacks `fcntl` locking (`fcntl = None` in `ovl.py`).
